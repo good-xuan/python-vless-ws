@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 import socket
 import struct
 import base64
 import asyncio
+import logging
 from collections import OrderedDict, deque
 from aiohttp import web
 
@@ -19,15 +21,16 @@ except ImportError:
     pass
 
 # 基础配置
-UUID = os.environ.get('UUID', '7bd180e8-1142-4387-93f5-03e8d750a896')
-DOMAIN = os.environ.get('DOMAIN', 'cf.877774.xyz')
-PORT = int(os.environ.get('SERVER_PORT') or os.environ.get('PORT') or 3000)
-SUB_PATH = os.environ.get('SUB_PATH', UUID[-12:]).lstrip('/')
-WSPATH = os.environ.get('WSPATH', UUID[:8]).lstrip('/')
+UUID = os.environ.get("UUID", "7bd180e8-1142-4387-93f5-03e8d750a896")
+DOMAIN = os.environ.get("DOMAIN", "cf.877774.xyz")
+PORT = int(os.environ.get("SERVER_PORT") or os.environ.get("PORT") or 3000)
+SUB_PATH = os.environ.get("SUB_PATH", UUID[-12:]).lstrip("/")
+WSPATH = os.environ.get("WSPATH", UUID[:8]).lstrip("/")
+DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true", "yes")
 
 # 防异常护栏参数（支持通过环境变量覆盖）
-MAX_CONN = int(os.environ.get('MAX_CONN') or 128)
-MAX_MSG_SIZE = int(os.environ.get('MAX_MSG_SIZE') or 262144)  # 单帧上限 256 KiB
+MAX_CONN = int(os.environ.get("MAX_CONN") or 128)
+MAX_MSG_SIZE = int(os.environ.get("MAX_MSG_SIZE") or 262144)  # 单帧上限 256 KiB
 
 # 128 KiB 缓冲水位：减少系统调用与背压暂停/恢复频次，降低同等流量下的 CPU Time
 READ_HIGH = 131072
@@ -37,31 +40,176 @@ WRITE_LOW = 32768
 
 DNS_CACHE_TTL = 120.0
 DNS_CACHE_MAX = 1000
+HANDSHAKE_TIMEOUT = 5.0
+CONNECT_TIMEOUT = 10.0
 
-UUID_BYTES = bytes.fromhex(UUID.replace('-', ''))
-VLESS_OK_HEADER = b'\x00\x00'
+UUID_HEX = UUID.replace("-", "")
+if len(UUID_HEX) != 32:
+    raise ValueError(f"Invalid UUID: {UUID}")
+UUID_BYTES = bytes.fromhex(UUID_HEX)
+VLESS_OK_HEADER = b"\x00\x00"
 
 # 启动时预生成订阅响应，零运行时开销
-_TLS = 'tls' if DOMAIN != '127.0.0.1' else 'none'
-_SUB_PORT = 443 if _TLS == 'tls' else PORT
+_TLS = "tls" if DOMAIN != "127.0.0.1" else "none"
+_SUB_PORT = 443 if _TLS == "tls" else PORT
 _VLESS_URI = (
     f"vless://{UUID}@{DOMAIN}:{_SUB_PORT}"
     f"?encryption=none&security={_TLS}&sni={DOMAIN}&fp=chrome&type=ws&host={DOMAIN}&path=%2F{WSPATH}#Node"
 )
-SUB_RESPONSE_TEXT = base64.b64encode(_VLESS_URI.encode()).decode() + '\n'
+SUB_RESPONSE_TEXT = base64.b64encode(_VLESS_URI.encode()).decode() + "\n"
+
+# 内置极简首页（零外部依赖、自适应深浅色主题）
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Welcome</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: rgba(255, 255, 255, 0.85);
+      --border: rgba(15, 23, 42, 0.08);
+      --text: #0f172a;
+      --muted: #64748b;
+      --ok: #10b981;
+      --shadow: 0 20px 50px rgba(15, 23, 42, 0.08);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: rgba(15, 23, 42, 0.78);
+        --border: rgba(255, 255, 255, 0.09);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --ok: #34d399;
+        --shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(600px circle at 15% 20%, rgba(59, 130, 246, 0.14), transparent 60%),
+        radial-gradient(500px circle at 85% 80%, rgba(16, 185, 129, 0.12), transparent 60%),
+        var(--bg);
+    }
+
+    .card {
+      width: 100%;
+      max-width: 440px;
+      padding: 40px 32px;
+      border-radius: 20px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      text-align: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      margin-bottom: 24px;
+      border-radius: 999px;
+      font-size: 13px;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+      animation: pulse 2s infinite;
+    }
+
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55); }
+      70% { box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+
+    h1 {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 12px;
+    }
+
+    p {
+      font-size: 15px;
+      line-height: 1.65;
+      color: var(--muted);
+      margin-bottom: 28px;
+    }
+
+    .time {
+      font-size: 13px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">
+      <span class="dot"></span>
+      <span>Service Online</span>
+    </div>
+    <h1>一切运行正常</h1>
+    <p>欢迎访问。当前服务已就绪，正在平稳运行中。</p>
+    <div class="time" id="clock">--:--:--</div>
+  </main>
+
+  <script>
+    const el = document.getElementById("clock");
+    const tick = () => {
+      el.textContent = new Date().toLocaleString("zh-CN", { hour12: false });
+    };
+    tick();
+    setInterval(tick, 1000);
+  </script>
+</body>
+</html>
+"""
 
 # LRU IPv4 DNS 缓存与活跃连接计数
 _dns_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()
 _active_conns = 0
 
 
+def _log_err(msg: str) -> None:
+    if DEBUG:
+        print(f"[debug] {msg}", file=sys.stderr, flush=True)
+
+
 def tune_socket(transport: asyncio.BaseTransport | None) -> None:
     """禁用 Nagle 算法、开启内核 TCP Keepalive 并设置写缓冲水位"""
     if transport is None:
         return
-    if hasattr(transport, 'set_write_buffer_limits'):
+    if hasattr(transport, "set_write_buffer_limits"):
         transport.set_write_buffer_limits(high=WRITE_HIGH, low=WRITE_LOW)
-    sock = transport.get_extra_info('socket')
+    sock = transport.get_extra_info("socket")
     if sock is None:
         return
     try:
@@ -93,6 +241,8 @@ async def resolve_ipv4(host: str) -> str:
         loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
         timeout=5.0,
     )
+    if not infos:
+        raise OSError(f"No IPv4 address for {host}")
     ip = infos[0][4][0]
     _dns_cache[host] = (ip, now + DNS_CACHE_TTL)
     if len(_dns_cache) > DNS_CACHE_MAX:
@@ -102,12 +252,13 @@ async def resolve_ipv4(host: str) -> str:
 
 def extract_early_data(request: web.Request) -> bytes | None:
     """兼容客户端 ?ed=2048 通过 Sec-WebSocket-Protocol 携带的 0-RTT 首包"""
-    header = request.headers.get('Sec-WebSocket-Protocol')
+    header = request.headers.get("Sec-WebSocket-Protocol")
     if not header or len(header) > 4096:
         return None
     try:
-        b64_str = header.split(',', 1)[0].strip()
-        padding = '=' * (-len(b64_str) % 4)
+        comma = header.find(",")
+        b64_str = (header[:comma] if comma != -1 else header).strip()
+        padding = "=" * (-len(b64_str) % 4)
         raw = base64.urlsafe_b64decode(b64_str + padding)
         if len(raw) >= 18 and raw[0] == 0 and raw[1:17] == UUID_BYTES:
             return raw
@@ -120,8 +271,15 @@ class RemoteProtocol(asyncio.Protocol):
     """基于原生 Transport 的低 CPU 零拷贝出站 TCP 协议实现"""
 
     __slots__ = (
-        'loop', 'transport', 'rx_queue', 'rx_bytes',
-        'rx_waiter', 'rx_paused', 'tx_can_write', 'eof', 'closed',
+        "loop",
+        "transport",
+        "rx_queue",
+        "rx_bytes",
+        "rx_waiter",
+        "rx_paused",
+        "tx_can_write",
+        "eof",
+        "closed",
     )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -224,8 +382,8 @@ async def ws_to_tcp(ws: web.WebSocketResponse, proto: RemoteProtocol) -> None:
                     await wait_write()
             elif msg_type in close_types:
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_err(f"ws_to_tcp: {exc}")
 
 
 async def tcp_to_ws(proto: RemoteProtocol, ws: web.WebSocketResponse) -> None:
@@ -242,50 +400,60 @@ async def tcp_to_ws(proto: RemoteProtocol, ws: web.WebSocketResponse) -> None:
                     return
                 await wait_readable()
 
-            # 单包零拷贝直发；积压多包合并为单帧减少 WS 帧封装与系统调用
             if len(queue) == 1:
                 chunk = queue.popleft()
+                on_consumed(len(chunk))
+                if first_chunk:
+                    await send_bytes(VLESS_OK_HEADER + chunk)
+                    first_chunk = False
+                else:
+                    await send_bytes(chunk)
             else:
-                chunk = b''.join(queue)
-                queue.clear()
-
-            on_consumed(len(chunk))
-
-            if first_chunk:
-                await send_bytes(VLESS_OK_HEADER + chunk)
-                first_chunk = False
-            else:
+                if first_chunk:
+                    # 单次 join 合并响应头与积压多包，避免额外拷贝
+                    payload_size = sum(map(len, queue))
+                    chunk = b"".join((VLESS_OK_HEADER, *queue))
+                    queue.clear()
+                    on_consumed(payload_size)
+                    first_chunk = False
+                else:
+                    chunk = b"".join(queue)
+                    queue.clear()
+                    on_consumed(len(chunk))
                 await send_bytes(chunk)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_err(f"tcp_to_ws: {exc}")
 
 
 async def vless_handler(request: web.Request) -> web.StreamResponse:
     global _active_conns
 
-    if _active_conns >= MAX_CONN:
-        return web.Response(status=503, text='503 Service Unavailable', content_type='text/plain')
+    # 轻量检查 Upgrade 头，避免提前调用 ws.can_prepare() 导致重复校验和日志告警
+    upgrade = request.headers.get("Upgrade")
+    if not upgrade or upgrade.lower() != "websocket":
+        return web.Response(status=403, text="403 Forbidden", content_type="text/plain")
 
-    # 关闭服务端主动心跳，避免无流量时唤醒进程阻碍平台休眠；仍自动响应客户端 Ping
+    if _active_conns >= MAX_CONN:
+        return web.Response(status=503, text="503 Service Unavailable", content_type="text/plain")
+
     ws = web.WebSocketResponse(
         heartbeat=None,
         compress=False,
         max_msg_size=MAX_MSG_SIZE,
     )
-    if not ws.can_prepare(request).ok:
-        return web.Response(status=403, text='403 Forbidden', content_type='text/plain')
 
     _active_conns += 1
     proto: RemoteProtocol | None = None
+    tasks: tuple[asyncio.Task[None], ...] = ()
     try:
         early_data = extract_early_data(request)
-        await ws.prepare(request)
+        await asyncio.wait_for(ws.prepare(request), timeout=HANDSHAKE_TIMEOUT)
         tune_socket(request.transport)
 
         if early_data is not None:
             data = early_data
         else:
-            first_msg = await asyncio.wait_for(ws.receive(), timeout=10.0)
+            first_msg = await asyncio.wait_for(ws.receive(), timeout=CONNECT_TIMEOUT)
             if first_msg.type is not web.WSMsgType.BINARY:
                 return ws
             data = first_msg.data
@@ -298,14 +466,14 @@ async def vless_handler(request: web.Request) -> web.StreamResponse:
         if idx + 4 > len(data) or data[idx] != 1:  # 仅处理 TCP (cmd = 1)
             return ws
 
-        port = struct.unpack_from('!H', data, idx + 1)[0]
+        port = struct.unpack_from("!H", data, idx + 1)[0]
         atyp = data[idx + 3]
         idx += 4
 
         if atyp == 1:  # IPv4
             if idx + 4 > len(data):
                 return ws
-            host = socket.inet_ntoa(data[idx:idx + 4])
+            host = socket.inet_ntoa(data[idx : idx + 4])
             idx += 4
         elif atyp == 2:  # 域名
             if idx + 1 > len(data):
@@ -314,7 +482,7 @@ async def vless_handler(request: web.Request) -> web.StreamResponse:
             idx += 1
             if idx + host_len > len(data):
                 return ws
-            host = data[idx:idx + host_len].decode('utf-8')
+            host = data[idx : idx + host_len].decode("utf-8")
             idx += host_len
         else:  # 纯 IPv4，直接拒绝 IPv6 (atyp == 3) 及未知类型
             return ws
@@ -328,7 +496,7 @@ async def vless_handler(request: web.Request) -> web.StreamResponse:
                 port,
                 family=socket.AF_INET,
             ),
-            timeout=10.0,
+            timeout=CONNECT_TIMEOUT,
         )
 
         # 零拷贝补发首包附带的 payload 数据
@@ -338,17 +506,21 @@ async def vless_handler(request: web.Request) -> web.StreamResponse:
                 await proto.tx_can_write.wait()
 
         # 双向并发流传输
-        t1 = asyncio.create_task(ws_to_tcp(ws, proto))
-        t2 = asyncio.create_task(tcp_to_ws(proto, ws))
+        tasks = (
+            asyncio.create_task(ws_to_tcp(ws, proto)),
+            asyncio.create_task(tcp_to_ws(proto, ws)),
+        )
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
 
-        _, pending = await asyncio.wait((t1, t2), return_when=asyncio.FIRST_COMPLETED)
-        for t in pending:
-            t.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_err(f"vless_handler: {exc}")
     finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         _active_conns -= 1
         if proto is not None:
             proto.close()
@@ -361,23 +533,34 @@ async def vless_handler(request: web.Request) -> web.StreamResponse:
     return ws
 
 
+async def index_handler(request: web.Request) -> web.Response:
+    return web.Response(text=INDEX_HTML, content_type="text/html")
+
+
 async def sub_handler(request: web.Request) -> web.Response:
-    return web.Response(text=SUB_RESPONSE_TEXT, content_type='text/plain')
+    return web.Response(text=SUB_RESPONSE_TEXT, content_type="text/plain")
 
 
 async def forbidden_handler(request: web.Request) -> web.Response:
-    return web.Response(status=403, text='403 Forbidden', content_type='text/plain')
+    return web.Response(status=403, text="403 Forbidden", content_type="text/plain")
 
 
 def main() -> None:
+    if not DEBUG:
+        # 屏蔽 ?ed=2048 在 Sec-WebSocket-Protocol 中触发的协议不匹配告警
+        logging.getLogger("aiohttp.websocket").setLevel(logging.ERROR)
+        logging.getLogger("aiohttp.web").setLevel(logging.ERROR)
+        logging.getLogger("aiohttp.server").setLevel(logging.ERROR)
+
     app = web.Application(client_max_size=16384)
-    app.router.add_get(f'/{SUB_PATH}', sub_handler)
-    app.router.add_get(f'/{WSPATH}', vless_handler)
-    app.router.add_route('*', '/', forbidden_handler)
-    app.router.add_route('*', '/{tail:.*}', forbidden_handler)
+    app.router.add_get("/", index_handler)
+    app.router.add_get(f"/{SUB_PATH}", sub_handler)
+    app.router.add_get(f"/{WSPATH}", vless_handler)
+    app.router.add_route("*", "/", forbidden_handler)
+    app.router.add_route("*", "/{tail:.*}", forbidden_handler)
     web.run_app(
         app,
-        host='0.0.0.0',
+        host="0.0.0.0",
         port=PORT,
         access_log=None,
         backlog=1024,
@@ -385,5 +568,5 @@ def main() -> None:
     )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
